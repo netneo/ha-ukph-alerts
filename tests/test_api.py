@@ -136,6 +136,22 @@ def test_river_stations():
     assert n == 1 and [s["ref"] for s in near] == ["A"]  # C is ~44 km away
 
 
+def test_river_stations_list_values():
+    """Issue #2: the EA sends lists for a station with two entries, which used to crash every river sensor."""
+    good = {"stationReference": "A", "label": "St Neots", "riverName": "River Great Ouse", "RLOIid": "6174",
+            "lat": 52.2, "long": -0.2, "stageScale": {"typicalRangeLow": 0.6, "typicalRangeHigh": 1.1},
+            "measures": [{"@id": "http://x/id/measures/A-level-stage-i-15_min-mASD", "parameter": "level"}]}
+    doubled = {**good, "stationReference": "L2105", "label": ["Knaresborough", "Knaresborough Temporary"],
+               "town": ["Knaresborough", "Knaresborough Temporary"], "riverName": ["River Nidd", "River Nidd"],
+               "RLOIid": ["10485", "8121"], "lat": [52.21, 52.22], "long": [-0.2, -0.21]}
+    broken = {**good, "stationReference": "X", "lat": "not a number"}
+    stations, total = parse_river_stations({"items": [broken, doubled, "junk", good]}, 52.2, -0.2)
+    assert total == 2 and [s["ref"] for s in stations] == ["A", "L2105"]
+    k = stations[1]
+    assert (k["station"], k["town"], k["river"]) == ("Knaresborough", "Knaresborough", "River Nidd")
+    assert k["link"].endswith("10485")
+
+
 def test_river_trend():
     st = {"typical_low": 0.8, "typical_high": 1.1, "highest_recent": 1.5}
     t = ["2026-10-15T01:15:00Z", "2026-10-15T01:00:00Z", "2026-10-15T00:45:00Z", "2026-10-15T00:30:00Z", "2026-10-15T00:15:00Z"]

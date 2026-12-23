@@ -368,6 +368,50 @@ def _distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 6371 * 2 * asin(sqrt(a))
 
 
+def _first(value: Any) -> Any:
+    """The EA sometimes sends a list where a station has two entries (e.g. a temporary gauge): use the first."""
+    if isinstance(value, list):
+        return value[0] if value else None
+    return value
+
+
+def _river_station(raw: dict[str, Any], lat: float, lon: float) -> dict[str, Any] | None:
+    """One usable level station, or None if it lacks a river name, typical range, GOV.UK page or level measure."""
+    s = {k: v if k == "measures" else _first(v) for k, v in raw.items()}
+    scale = s.get("stageScale")
+    if not (s.get("riverName") and s.get("RLOIid") and isinstance(scale, dict)):
+        return None
+    scale = {k: _first(v) for k, v in scale.items()}
+    low, high = scale.get("typicalRangeLow"), scale.get("typicalRangeHigh")
+    if low is None or high is None or s.get("lat") is None or s.get("long") is None:
+        return None
+    measures = s.get("measures") or []
+    measures = measures if isinstance(measures, list) else [measures]
+    ids = [m["@id"].rsplit("/", 1)[-1] for m in measures
+           if isinstance(m, dict) and m.get("parameter") == "level" and m.get("@id")]
+    # The typical range is in stage terms, so prefer the stage-datum measure.
+    measure = next((m for m in ids if m.endswith("-mASD")), ids[0] if ids else None)
+    if not measure:
+        return None
+    rloi = str(s["RLOIid"]).split(",")[0].strip()
+    label = s.get("label") or s.get("town") or s["stationReference"]
+    # "Bourn Brook at Bourn Brook" reads badly, so use the town when the station is named after its river.
+    place = (s.get("town") or label) if label.lower() in s["riverName"].lower() else label
+    return {
+        "ref": s["stationReference"],
+        "station": place,
+        "town": s.get("town"),
+        "river": s["riverName"],
+        "measure": measure,
+        "distance_km": round(_distance_km(lat, lon, float(s["lat"]), float(s["long"])), 1),
+        "typical_low": float(low),
+        "typical_high": float(high),
+        "highest_recent": (scale.get("highestRecent") or {}).get("value"),
+        "max_on_record": (scale.get("maxOnRecord") or {}).get("value"),
+        "link": EA_STATION_PAGE.format(rloi=rloi),
+    }
+
+
 def parse_river_stations(
     data: dict[str, Any], lat: float, lon: float, radius_km: float | None = None
 ) -> tuple[list[dict[str, Any]], int]:
@@ -380,37 +424,12 @@ def parse_river_stations(
         raise ApiError("EA stations response has no items list")
     usable = []
     for s in items:
-        scale = s.get("stageScale")
-        if not (s.get("riverName") and s.get("RLOIid") and isinstance(scale, dict)):
-            continue
-        low, high = scale.get("typicalRangeLow"), scale.get("typicalRangeHigh")
-        if low is None or high is None or s.get("lat") is None or s.get("long") is None:
-            continue
-        measures = s.get("measures") or []
-        measures = measures if isinstance(measures, list) else [measures]
-        ids = [m["@id"].rsplit("/", 1)[-1] for m in measures
-               if isinstance(m, dict) and m.get("parameter") == "level" and m.get("@id")]
-        # The typical range is in stage terms, so prefer the stage-datum measure.
-        measure = next((m for m in ids if m.endswith("-mASD")), ids[0] if ids else None)
-        if not measure:
-            continue
-        rloi = str(s["RLOIid"]).split(",")[0].strip()
-        label = s.get("label") or s.get("town") or s["stationReference"]
-        # "Bourn Brook at Bourn Brook" reads badly, so use the town when the station is named after its river.
-        place = (s.get("town") or label) if label.lower() in s["riverName"].lower() else label
-        usable.append({
-            "ref": s["stationReference"],
-            "station": place,
-            "town": s.get("town"),
-            "river": s["riverName"],
-            "measure": measure,
-            "distance_km": round(_distance_km(lat, lon, float(s["lat"]), float(s["long"])), 1),
-            "typical_low": float(low),
-            "typical_high": float(high),
-            "highest_recent": (scale.get("highestRecent") or {}).get("value"),
-            "max_on_record": (scale.get("maxOnRecord") or {}).get("value"),
-            "link": EA_STATION_PAGE.format(rloi=rloi),
-        })
+        try:
+            station = _river_station(s, lat, lon)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue  # one malformed station shouldn't sink the rest
+        if station:
+            usable.append(station)
     # The EA's own distance filter is looser than true distance (it returned 12.5 km for a 10 km search).
     if radius_km is not None:
         usable = [u for u in usable if u["distance_km"] <= radius_km]
